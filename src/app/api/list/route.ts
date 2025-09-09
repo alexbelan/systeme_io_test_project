@@ -2,36 +2,65 @@ import { NextRequest, NextResponse } from "next/server";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 
-type Query = {
-  target: "products" | "pages" | "price-plans";
-  q?: string;
-  active?: "true" | "false";
-  dateFrom?: string;
-  dateTo?: string;
-};
+type Target = "products" | "pages" | "price-plans";
 
 export async function GET(req: NextRequest) {
   const { searchParams } = new URL(req.url);
-  const target = searchParams.get("target") as Query["target"] | null;
-  if (!target)
-    return NextResponse.json({ error: "target required" }, { status: 400 });
 
+  const target = searchParams.get("target") as Target | null;
+  if (!target) return jsonError("target required", 400);
+
+  const rows = await readRows(target);
+  const query = parseQuery(searchParams, target);
+  const filtered = applyFilters(rows, query);
+
+  return NextResponse.json(filtered);
+}
+
+async function readRows(target: Target) {
   const file = path.resolve(process.cwd(), `src/data/mocks/${target}.json`);
   const raw = await readFile(file, "utf8");
-  let rows = JSON.parse(raw) as any[];
+  return JSON.parse(raw) as any[];
+}
 
-  const q = searchParams.get("q");
-  if (q && q.trim()) {
-    const ql = q.toLocaleLowerCase();
-    rows = rows.filter((row) =>
-      JSON.stringify(row).toLocaleLowerCase().includes(ql)
-    );
-  }
+function parseQuery(searchParams: URLSearchParams, target: Target) {
+  return {
+    target,
+    q: toNullable(searchParams.get("q")),
+    active: searchParams.has("active")
+      ? searchParams.get("active") === "true"
+      : undefined,
+    boolParams: searchParams.getAll("bool"),
+    dateFromParams: searchParams.getAll("dateFrom"),
+    dateToParams: searchParams.getAll("dateTo"),
+    legacyFrom: toNullable(searchParams.get("dateFrom")),
+    legacyTo: toNullable(searchParams.get("dateTo")),
+  } as const;
+}
 
-  // Generic boolean filters: bool=path:true
-  const boolParams = searchParams.getAll("bool");
+function applyFilters(rows: any[], q: ReturnType<typeof parseQuery>) {
+  let out = rows;
+  out = filterByText(out, q.q);
+  out = filterByBoolean(out, q.boolParams, q.active);
+  out = filterByDates(out, q);
+  return out;
+}
+
+function filterByText(rows: any[], q: string | null) {
+  if (!q || !q.trim()) return rows;
+  const ql = q.toLocaleLowerCase();
+  return rows.filter((row) =>
+    JSON.stringify(row).toLocaleLowerCase().includes(ql)
+  );
+}
+
+function filterByBoolean(
+  rows: any[],
+  boolParams: string[],
+  active: boolean | undefined
+) {
   if (boolParams.length) {
-    rows = rows.filter((r) =>
+    return rows.filter((r) =>
       boolParams.every((bp) => {
         const [pathExpr, valExpr] = bp.split(":");
         const want = valExpr === "true";
@@ -39,44 +68,24 @@ export async function GET(req: NextRequest) {
         return Boolean(got) === want;
       })
     );
-  } else if (searchParams.has("active")) {
-    // Back-compat: explicit 'active' flag
-    const want = searchParams.get("active") === "true";
-    rows = rows.filter((r) => Boolean((r as any).active) === want);
   }
+  if (typeof active === "boolean") {
+    return rows.filter((r) => Boolean((r as any).active) === active);
+  }
+  return rows;
+}
 
-  const dateFieldByTarget: Record<string, string[]> = {
-    products: ["createdAt"],
-    pages: ["publishedAt", "updatedAt"],
-    "price-plans": ["createdAt", "removedAt"],
-  };
+function filterByDates(rows: any[], q: ReturnType<typeof parseQuery>) {
+  const fromMap = toDateMap(q.dateFromParams);
+  const toMap = toDateMap(q.dateToParams);
+  const hasGeneric = fromMap.size || toMap.size;
 
-  const dateFromParams = searchParams.getAll("dateFrom");
-  const dateToParams = searchParams.getAll("dateTo");
-  if (dateFromParams.length || dateToParams.length) {
-    const fromMap = new Map<string, number>();
-    for (const p of dateFromParams) {
-      const idx = p.indexOf(":");
-      if (idx > 0) {
-        const pathExpr = p.slice(0, idx);
-        const iso = p.slice(idx + 1);
-        fromMap.set(pathExpr, new Date(iso).getTime());
-      }
-    }
-    const toMap = new Map<string, number>();
-    for (const p of dateToParams) {
-      const idx = p.indexOf(":");
-      if (idx > 0) {
-        const pathExpr = p.slice(0, idx);
-        const iso = p.slice(idx + 1);
-        toMap.set(pathExpr, new Date(iso).getTime());
-      }
-    }
+  if (hasGeneric) {
     const paths = new Set<string>([
       ...Array.from(fromMap.keys()),
       ...Array.from(toMap.keys()),
     ]);
-    rows = rows.filter((r) => {
+    return rows.filter((r) => {
       for (const p of paths) {
         const v = getByPath(r, p);
         if (!v) return false;
@@ -87,28 +96,45 @@ export async function GET(req: NextRequest) {
       }
       return true;
     });
-  } else {
-    // Back-compat: single dateFrom/dateTo across well-known fields
-    const from = searchParams.get("dateFrom");
-    const to = searchParams.get("dateTo");
-    if (from || to) {
-      const fields = dateFieldByTarget[target] ?? [];
-      const fromMs = from ? new Date(from).getTime() : -Infinity;
-      const toMs = to ? new Date(to).getTime() : Infinity;
-      rows = rows.filter((r) =>
-        fields.some((f) => {
-          const v = f
-            .split(".")
-            .reduce((a: any, k) => (a ? a[k] : undefined), r);
-          if (!v) return false;
-          const t = new Date(v).getTime();
-          return t >= fromMs && t <= toMs;
-        })
-      );
-    }
   }
 
-  return NextResponse.json(rows);
+  if (q.legacyFrom || q.legacyTo) {
+    const dateFieldByTarget: Record<string, string[]> = {
+      products: ["createdAt"],
+      pages: ["publishedAt", "updatedAt"],
+      "price-plans": ["createdAt", "removedAt"],
+    };
+    const fields = dateFieldByTarget[q.target] ?? [];
+    const fromMs = q.legacyFrom ? new Date(q.legacyFrom).getTime() : -Infinity;
+    const toMs = q.legacyTo ? new Date(q.legacyTo).getTime() : Infinity;
+    return rows.filter((r) =>
+      fields.some((f) => {
+        const v = f.split(".").reduce((a: any, k) => (a ? a[k] : undefined), r);
+        if (!v) return false;
+        const t = new Date(v).getTime();
+        return t >= fromMs && t <= toMs;
+      })
+    );
+  }
+
+  return rows;
+}
+
+function toDateMap(params: string[]) {
+  const m = new Map<string, number>();
+  for (const p of params) {
+    const idx = p.indexOf(":");
+    if (idx > 0) {
+      const pathExpr = p.slice(0, idx);
+      const iso = p.slice(idx + 1);
+      m.set(pathExpr, new Date(iso).getTime());
+    }
+  }
+  return m;
+}
+
+function toNullable(v: string | null) {
+  return v ?? null;
 }
 
 function getByPath(obj: any, pathExpr: string) {
@@ -119,4 +145,8 @@ function getByPath(obj: any, pathExpr: string) {
     cur = cur[p];
   }
   return cur;
+}
+
+function jsonError(message: string, status: number) {
+  return NextResponse.json({ error: message }, { status });
 }
